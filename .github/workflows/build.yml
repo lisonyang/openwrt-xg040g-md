@@ -111,7 +111,8 @@ jobs:
           chmod 755 files/usr/libexec/mesh-topology-probe files/usr/share/rpcd/ucode/luci.mesh_topology
           make defconfig
           grep -E "^CONFIG_TARGET_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y$" .config
-          grep -E "^CONFIG_PACKAGE_(tailscale|dnsmasq-full|kmod-nft-offload|kmod-tcp-bbr|luci-light|curl|htop|nano|zram-swap|kmod-zram)=" .config
+          grep -E "^CONFIG_LUCI_LANG_zh_Hans=y$" .config
+          grep -E "^CONFIG_PACKAGE_(tailscale|dnsmasq-full|kmod-nft-offload|kmod-tcp-bbr|luci|luci-light|luci-app-package-manager|luci-i18n-base-zh-cn|curl|htop|nano|zram-swap|kmod-zram)=" .config
           ! grep -q "^CONFIG_PACKAGE_kmod-airoha-xpon=y$" .config
 
       - name: Download sources
