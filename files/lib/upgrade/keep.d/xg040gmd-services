@@ -1,0 +1,8 @@
+/opt/ec20-sms/
+/etc/ec20-sms/
+/opt/nezha/
+/etc/init.d/ec20-smsd
+/etc/init.d/nezha-agent
+/etc/tailscale/
+/etc/lddla/bob.conf
+/etc/lddla/ri.bin

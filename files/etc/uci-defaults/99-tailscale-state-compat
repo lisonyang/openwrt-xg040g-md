@@ -1,0 +1,7 @@
+#!/bin/sh
+# Preserve legacy tailscale state path (/etc/config/tailscaled.state) when upgrading
+if [ -f /etc/config/tailscaled.state ] && [ ! -f /etc/tailscale/tailscaled.state ]; then
+	uci -q set tailscale.settings.state_file='/etc/config/tailscaled.state'
+	uci -q commit tailscale
+fi
+exit 0

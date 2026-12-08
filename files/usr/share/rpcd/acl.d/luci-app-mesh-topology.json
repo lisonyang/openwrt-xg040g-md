@@ -1,0 +1,12 @@
+{
+	"luci-app-mesh-topology": {
+		"description": "Grant LuCI access to enterprise Mesh and LAN topology view",
+		"read": {
+			"ubus": {
+				"luci.mesh_topology": [
+					"status"
+				]
+			}
+		}
+	}
+}

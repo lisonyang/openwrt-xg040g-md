@@ -1,0 +1,623 @@
+#!/usr/bin/env ucode
+'use strict';
+
+import { popen, open, readfile, writefile, lsdir } from 'fs';
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+
+const CACHE_FILE = '/tmp/mtopo_probe_cache.json';
+
+function trim(s) {
+	return s ? replace('' + s, /^\s+|\s+$/g, '') : '';
+}
+
+function read_line(path) {
+	try {
+		let c = readfile(path);
+		return c ? trim(split(c, '\n')[0]) : '';
+	} catch (e) {
+		return '';
+	}
+}
+
+function load_cache() {
+	try {
+		let raw = readfile(CACHE_FILE);
+		return raw ? (json(raw) || {}) : {};
+	} catch (e) {
+		return {};
+	}
+}
+
+function save_cache(c) {
+	try {
+		writefile(CACHE_FILE, sprintf('%J', c));
+	} catch (e) {}
+}
+
+function read_openwrt_desc() {
+	let txt = readfile('/etc/openwrt_release') || '';
+	for (let line in split(txt, '\n')) {
+		let m = match(line, /^DISTRIB_DESCRIPTION=['"]?([^'"]+)['"]?/);
+		if (m && m[1]) return m[1];
+	}
+	return 'OpenWrt';
+}
+
+function read_iface_ipv4(dev) {
+	let p = popen(sprintf('ip -4 -o addr show dev %s 2>/dev/null', dev), 'r');
+	if (!p) return '';
+	let out = p.read('all') || '';
+	p.close();
+	let m = match(out, /inet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/);
+	return m ? m[1] : '';
+}
+
+function read_port_stats(dev) {
+	let oper = read_line(sprintf('/sys/class/net/%s/operstate', dev));
+	let carrier = read_line(sprintf('/sys/class/net/%s/carrier', dev));
+	let spd = int(read_line(sprintf('/sys/class/net/%s/speed', dev)) || '-1');
+	let dup = read_line(sprintf('/sys/class/net/%s/duplex', dev));
+	let rx = int(read_line(sprintf('/sys/class/net/%s/statistics/rx_bytes', dev)) || '0');
+	let tx = int(read_line(sprintf('/sys/class/net/%s/statistics/tx_bytes', dev)) || '0');
+	let up = (oper == 'up' || carrier == '1');
+	return {
+		name: dev,
+		up: up,
+		speed: up ? (spd > 0 ? spd : 1000) : 0,
+		duplex: dup || '',
+		rx_bytes: rx,
+		tx_bytes: tx
+	};
+}
+
+function get_br_ports(lan_dev) {
+	let list = lsdir(sprintf('/sys/class/net/%s/brif', lan_dev)) || [];
+	sort(list);
+	return list;
+}
+
+function get_brforward_map(lan_dev, br_ports) {
+	let port_names = {};
+	for (let p in br_ports) {
+		let pno_str = read_line(sprintf('/sys/class/net/%s/brif/%s/port_no', lan_dev, p));
+		if (pno_str) {
+			let pno = int(pno_str, 0);
+			if (pno > 0) port_names[pno] = p;
+		}
+	}
+	let mac_to_port = {};
+	let f = open(sprintf('/sys/class/net/%s/brforward', lan_dev), 'r');
+	if (f) {
+		let b = f.read('all');
+		f.close();
+		for (let i = 0; i + 16 <= length(b); i += 16) {
+			let mac = lc(sprintf('%02x:%02x:%02x:%02x:%02x:%02x',
+				ord(b, i), ord(b, i+1), ord(b, i+2), ord(b, i+3), ord(b, i+4), ord(b, i+5)));
+			let port_no = ord(b, i+6);
+			let is_local = ord(b, i+7);
+			if (!is_local && port_names[port_no]) {
+				mac_to_port[mac] = port_names[port_no];
+			}
+		}
+	}
+	return mac_to_port;
+}
+
+function get_ip_neigh(lan_dev) {
+	let neigh = {};
+	let p = popen(sprintf('ip -4 neigh show dev %s 2>/dev/null', lan_dev), 'r');
+	if (!p) return neigh;
+	let out = p.read('all') || '';
+	p.close();
+	for (let line in split(out, '\n')) {
+		line = trim(line);
+		if (!line) continue;
+		let parts = split(line, /\s+/);
+		let ip = parts[0];
+		let mac = '';
+		let state = parts[length(parts) - 1];
+		for (let i = 1; i < length(parts) - 1; i++) {
+			if (parts[i] == 'lladdr') mac = lc(parts[i+1]);
+		}
+		neigh[ip] = { ip: ip, mac: mac, state: state };
+	}
+	return neigh;
+}
+
+function get_dhcp_leases() {
+	let leases = [];
+	let content = readfile('/tmp/dhcp.leases') || '';
+	for (let line in split(content, '\n')) {
+		line = trim(line);
+		if (!line) continue;
+		let parts = split(line, /\s+/);
+		if (length(parts) >= 4) {
+			push(leases, {
+				expires: int(parts[0]),
+				mac: lc(parts[1]),
+				ip: parts[2],
+				hostname: parts[3] == '*' ? '' : parts[3]
+			});
+		}
+	}
+	return leases;
+}
+
+function get_auth_config() {
+	let user = 'root';
+	let passwords = [];
+	try {
+		let ctx = cursor();
+		let u = ctx.get('topology', 'auth', 'username');
+		let pw = ctx.get('topology', 'auth', 'password');
+		if (u) user = '' + u;
+		if (pw != null && pw != '') push(passwords, '' + pw);
+	} catch (e) {}
+	if (index(passwords, 'password') < 0) push(passwords, 'password');
+	return { user: user, pass_csv: join(',', passwords) };
+}
+
+function shell_escape(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function parallel_probe_openwrt(ips, cache, force) {
+	let now = time();
+	let auth = get_auth_config();
+	let args = [];
+	let queried = [];
+
+	for (let ip in ips) {
+		let c = cache[ip];
+		if (c && c.is_openwrt) {
+			push(queried, ip);
+			push(args, sprintf('%s|%s|0', ip, c.token || ''));
+		} else if (force || !c || (now - (c.checked_at || 0)) > 45) {
+			push(queried, ip);
+			push(args, sprintf('%s||1', ip));
+		}
+	}
+
+	if (length(args) == 0) return {};
+
+	let out_dir = '/tmp/mtopo_run';
+	let cmd = sprintf('/usr/libexec/mesh-topology-probe %s %s %s',
+		shell_escape(out_dir), shell_escape(auth.user), shell_escape(auth.pass_csv));
+	for (let a in args) {
+		cmd += ' ' + shell_escape(a);
+	}
+
+	let p = popen(cmd, 'r');
+	if (p) {
+		p.read('all');
+		p.close();
+	}
+
+	let results = {};
+	for (let ip in queried) {
+		let raw = readfile(sprintf('%s/%s.json', out_dir, ip));
+		if (raw) {
+			try {
+				let parsed = json(raw);
+				if (parsed && parsed.ok) {
+					if (parsed.auth_failed) {
+						results[ip] = { is_openwrt: true, auth_ok: false };
+						cache[ip] = { is_openwrt: true, checked_at: now };
+					} else {
+						let map = {};
+						if (type(parsed.batch) == 'array') {
+							for (let item in parsed.batch) {
+								map[item.id] = item?.result?.[1];
+							}
+						}
+						results[ip] = {
+							is_openwrt: true,
+							auth_ok: true,
+							board: map[2] || {},
+							info: map[3] || {},
+							netdevs: map[4] || {},
+							wireless: map[5] || {},
+							usteer_local: map[6] || {},
+							usteer_peers: map[7] || {}
+						};
+						cache[ip] = { is_openwrt: true, token: parsed.token, checked_at: now };
+					}
+					continue;
+				}
+			} catch (e) {}
+		}
+		cache[ip] = { is_openwrt: false, checked_at: now };
+	}
+
+	save_cache(cache);
+	return results;
+}
+
+function parse_openwrt_subnode(ip, mac, hostname_hint, master_port, raw) {
+	if (!raw.auth_ok) {
+		return {
+			id: 'node-' + mac,
+			type: 'router',
+			role: 'OpenWrt',
+			name: hostname_hint || ip,
+			ip: ip,
+			mac: uc(mac),
+			online: true,
+			auth_ok: false,
+			master_port: master_port,
+			ports: [],
+			radios: [],
+			usteer_peers: [],
+			wifi_clients: []
+		};
+	}
+
+	let netdevs = raw.netdevs || {};
+	let ports = [];
+	let uplink_port = '';
+	let uplink_speed = 0;
+
+	let dev_names = keys(netdevs);
+	sort(dev_names);
+	for (let k in dev_names) {
+		let d = netdevs[k];
+		if (!d || (d.devtype != 'dsa' && d.devtype != 'ethernet')) continue;
+		if (k == 'lo' || k == 'eth0') continue;
+		let up = d.link?.carrier == true;
+		let speed = up ? (d.link?.speed > 0 ? d.link.speed : 1000) : 0;
+		if (up && !uplink_port) {
+			uplink_port = k;
+			uplink_speed = speed;
+		}
+		push(ports, {
+			name: k,
+			up: up,
+			speed: speed,
+			duplex: d.link?.duplex || '',
+			rx_bytes: d.stats?.rx_bytes || 0,
+			tx_bytes: d.stats?.tx_bytes || 0
+		});
+	}
+
+	let radios = [];
+	let wifi_clients = [];
+	let w = raw.wireless || {};
+	let rnames = keys(w);
+	sort(rnames);
+	for (let rname in rnames) {
+		let r = w[rname];
+		if (!r || !r.up) continue;
+		let band_raw = r.config?.band || '';
+		let band = (band_raw == '5g' || (r.iwinfo?.frequency || 0) >= 5000) ? '5G' :
+		           ((band_raw == '6g' || (r.iwinfo?.frequency || 0) >= 5900) ? '6G' : '2.4G');
+		let channel = r.iwinfo?.channel || r.config?.channel || '';
+		let htmode = r.config?.htmode || '';
+		let ifaces = r.interfaces || [];
+		for (let iface in ifaces) {
+			let icfg = iface.config || {};
+			if (icfg.disabled) continue;
+			let iwinfo = iface.iwinfo || r.iwinfo || {};
+			let ssid = icfg.ssid || iwinfo.ssid || '';
+			let stations = iface.stations || [];
+			if (type(stations) == 'array') {
+				for (let st in stations) {
+					if (!st?.mac) continue;
+					push(wifi_clients, {
+						mac: lc(st.mac),
+						band: band,
+						ssid: ssid,
+						signal: st.signal || 0,
+						noise: st.noise || iwinfo.noise || 0,
+						rx_rate: st.rx?.rate || 0,
+						tx_rate: st.tx?.rate || 0
+					});
+				}
+			}
+			push(radios, {
+				band: band,
+				ssid: ssid,
+				bssid: iwinfo.bssid || '',
+				channel: '' + channel,
+				htmode: htmode,
+				txpower: iwinfo.txpower || 0,
+				kvr: (icfg.ieee80211k && icfg.ieee80211r && icfg.bss_transition) ? true : false,
+				mobility_domain: icfg.mobility_domain || '',
+				n_assoc: length(stations)
+			});
+		}
+	}
+
+	let peers = keys(raw.usteer_peers || {});
+	let mem_total = raw.info?.memory?.total || 0;
+	let mem_avail = raw.info?.memory?.available || raw.info?.memory?.free || 0;
+	let is_ap = length(radios) > 0;
+
+	return {
+		id: 'node-' + mac,
+		type: is_ap ? 'ap' : 'router',
+		role: is_ap ? (length(peers) > 0 ? 'Mesh AP' : 'AP') : '子节点',
+		name: raw.board?.hostname || hostname_hint || ip,
+		model: raw.board?.model || '',
+		release: raw.board?.release?.description || '',
+		kernel: raw.board?.kernel || '',
+		ip: ip,
+		mac: uc(mac),
+		online: true,
+		auth_ok: true,
+		uptime: raw.info?.uptime || 0,
+		mem_total: mem_total,
+		mem_used_pct: mem_total > 0 ? int(((mem_total - mem_avail) * 100) / mem_total) : 0,
+		master_port: master_port,
+		uplink_port: uplink_port,
+		uplink_speed: uplink_speed,
+		ports: ports,
+		radios: radios,
+		usteer_peers: peers,
+		wifi_clients: wifi_clients
+	};
+}
+
+function collect_topology(force) {
+	let ub = connect();
+	let wan_st = ub ? (ub.call('network.interface.wan', 'status') || {}) : {};
+	let lan_st = ub ? (ub.call('network.interface.lan', 'status') || {}) : {};
+
+	let lan_dev = lan_st?.l3_device || lan_st?.device || 'br-lan';
+	let lan_ip = lan_st?.['ipv4-address']?.[0]?.address || '';
+	let lan_mask = lan_st?.['ipv4-address']?.[0]?.mask || 24;
+
+	let wan_dev = wan_st?.l3_device || wan_st?.device || '';
+	let wan_ip = wan_st?.['ipv4-address']?.[0]?.address || '';
+	let wan_gw = '';
+	if (type(wan_st?.route) == 'array') {
+		for (let rt in wan_st.route) {
+			if (rt.target == '0.0.0.0' && rt.mask == 0 && rt.nexthop) {
+				wan_gw = rt.nexthop;
+				break;
+			}
+		}
+	}
+
+	let br_ports = get_br_ports(lan_dev);
+	let master_ports = [];
+	let port_speed_map = {};
+	for (let p in br_ports) {
+		let ps = read_port_stats(p);
+		ps.role = 'LAN';
+		port_speed_map[p] = ps.speed;
+		push(master_ports, ps);
+	}
+	if (wan_dev && index(br_ports, wan_dev) < 0) {
+		let wps = read_port_stats(wan_dev);
+		wps.role = 'WAN';
+		port_speed_map[wan_dev] = wps.speed;
+		push(master_ports, wps);
+	}
+
+	let leases = get_dhcp_leases();
+	let neigh_pre = get_ip_neigh(lan_dev);
+
+	let candidate_ips = [];
+	let seen_ip = {};
+	for (let l in leases) {
+		if (l.ip && l.ip != lan_ip && !seen_ip[l.ip]) {
+			seen_ip[l.ip] = true;
+			push(candidate_ips, l.ip);
+		}
+	}
+	for (let ip, n in neigh_pre) {
+		if (ip && ip != lan_ip && n.state != 'FAILED' && !seen_ip[ip]) {
+			seen_ip[ip] = true;
+			push(candidate_ips, ip);
+		}
+	}
+
+	let cache = load_cache();
+	let openwrt_map = parallel_probe_openwrt(candidate_ips, cache, force == true);
+
+	let fdb_map = get_brforward_map(lan_dev, br_ports);
+	let neigh_map = get_ip_neigh(lan_dev);
+
+	let hosts = {};
+	for (let l in leases) {
+		hosts[l.mac] = {
+			mac: l.mac,
+			ip: l.ip,
+			hostname: l.hostname,
+			lease_expires: l.expires,
+			neigh_state: neigh_map[l.ip]?.state || ''
+		};
+	}
+	for (let ip, n in neigh_map) {
+		if (!n.mac || ip == lan_ip) continue;
+		if (!hosts[n.mac]) {
+			hosts[n.mac] = {
+				mac: n.mac,
+				ip: ip,
+				hostname: '',
+				lease_expires: 0,
+				neigh_state: n.state
+			};
+		} else {
+			hosts[n.mac].neigh_state = n.state;
+			if (!hosts[n.mac].ip) hosts[n.mac].ip = ip;
+		}
+	}
+
+	let subnodes = [];
+	let subnode_by_mac = {};
+	let subnode_by_port = {};
+	let wifi_client_map = {};
+
+	for (let mac, h in hosts) {
+		let raw = h.ip ? openwrt_map[h.ip] : null;
+		if (!raw || !raw.is_openwrt) continue;
+		let mport = fdb_map[mac] || '';
+		let node = parse_openwrt_subnode(h.ip, mac, h.hostname, mport, raw);
+		node.port_speed = mport ? (port_speed_map[mport] || 0) : 0;
+		push(subnodes, node);
+		subnode_by_mac[mac] = node;
+		if (mport && !subnode_by_port[mport]) {
+			subnode_by_port[mport] = node;
+		}
+		for (let wc in node.wifi_clients) {
+			wifi_client_map[wc.mac] = {
+				parent_id: node.id,
+				parent_name: node.name,
+				band: wc.band,
+				ssid: wc.ssid,
+				signal: wc.signal,
+				rx_rate: wc.rx_rate,
+				tx_rate: wc.tx_rate
+			};
+		}
+	}
+
+	sort(subnodes, (a, b) => (a.master_port || a.ip) < (b.master_port || b.ip) ? -1 : 1);
+
+	let clients = [];
+	for (let mac, h in hosts) {
+		if (subnode_by_mac[mac]) continue;
+		let fport = fdb_map[mac] || '';
+		let wc = wifi_client_map[mac];
+		let online = (fport != '') || (wc != null) || (h.neigh_state == 'REACHABLE' || h.neigh_state == 'DELAY' || h.neigh_state == 'PROBE');
+
+		let parent_id = 'master';
+		let link_type = online ? 'wired' : 'offline';
+		let link_label = '';
+		let detail_conn = {};
+
+		if (wc) {
+			parent_id = wc.parent_id;
+			link_type = 'wifi';
+			link_label = wc.band + (wc.signal ? sprintf(' %ddBm', wc.signal) : '');
+			detail_conn = {
+				via: wc.parent_name,
+				band: wc.band,
+				ssid: wc.ssid,
+				signal: wc.signal,
+				rx_rate: wc.rx_rate,
+				tx_rate: wc.tx_rate
+			};
+		} else if (fport && subnode_by_port[fport]) {
+			let ap = subnode_by_port[fport];
+			parent_id = ap.id;
+			link_type = 'wired';
+			link_label = '有线';
+			detail_conn = {
+				via: ap.name,
+				master_port: fport
+			};
+		} else if (fport) {
+			parent_id = 'master';
+			link_type = 'wired';
+			let spd = port_speed_map[fport] || 0;
+			link_label = uc(fport) + (spd >= 1000 ? sprintf(' · %gG', spd / 1000.0) : (spd > 0 ? sprintf(' · %dM', spd) : ''));
+			detail_conn = {
+				master_port: fport,
+				speed: spd
+			};
+		}
+
+		push(clients, {
+			id: 'client-' + mac,
+			type: 'client',
+			role: link_type == 'wifi' ? '无线终端' : (online ? '有线终端' : '离线'),
+			name: h.hostname || h.ip || uc(mac),
+			ip: h.ip || '',
+			mac: uc(mac),
+			online: online,
+			parent_id: parent_id,
+			link_type: link_type,
+			link_label: link_label,
+			master_port: fport,
+			neigh_state: h.neigh_state,
+			lease_expires: h.lease_expires,
+			conn: detail_conn
+		});
+	}
+
+	sort(clients, (a, b) => {
+		if (a.online != b.online) return a.online ? -1 : 1;
+		return (a.ip || a.name) < (b.ip || b.name) ? -1 : 1;
+	});
+
+	let mesh_links = [];
+	let seen_pair = {};
+	let subnode_by_ip = {};
+	for (let s in subnodes) subnode_by_ip[s.ip] = s;
+	for (let s in subnodes) {
+		for (let pip in (s.usteer_peers || [])) {
+			let peer = subnode_by_ip[pip];
+			if (!peer || peer.id == s.id) continue;
+			let pair_key = s.id < peer.id ? (s.id + '|' + peer.id) : (peer.id + '|' + s.id);
+			if (!seen_pair[pair_key]) {
+				seen_pair[pair_key] = true;
+				push(mesh_links, { from: s.id, to: peer.id, label: 'Mesh' });
+			}
+		}
+	}
+
+	let uptime_raw = read_line('/proc/uptime');
+	let uptime_sec = uptime_raw ? int(split(uptime_raw, /\s+/)[0]) : 0;
+	let mem_total = 0;
+	let mem_avail = 0;
+	for (let line in split(readfile('/proc/meminfo') || '', '\n')) {
+		if (index(line, 'MemTotal:') == 0) mem_total = int(split(trim(line), /\s+/)[1]) * 1024;
+		if (index(line, 'MemAvailable:') == 0) mem_avail = int(split(trim(line), /\s+/)[1]) * 1024;
+	}
+
+	let ts_ip = read_iface_ipv4('tailscale0');
+	let wan_speed = wan_dev ? (port_speed_map[wan_dev] || 0) : 0;
+
+	return {
+		timestamp: time(),
+		wan: {
+			id: 'wan',
+			type: 'wan',
+			role: 'WAN',
+			name: 'WAN',
+			up: wan_st?.up == true,
+			device: wan_dev,
+			proto: wan_st?.proto || '',
+			ip: wan_ip,
+			gateway: wan_gw,
+			speed: wan_speed,
+			uptime: wan_st?.uptime || 0
+		},
+		master: {
+			id: 'master',
+			type: 'master',
+			role: '主路由',
+			name: read_line('/proc/sys/kernel/hostname') || 'OpenWrt',
+			model: read_line('/tmp/sysinfo/model') || '',
+			release: read_openwrt_desc(),
+			kernel: read_line('/proc/sys/kernel/osrelease') || '',
+			ip: lan_ip,
+			cidr: lan_ip ? sprintf('%s/%d', lan_ip, lan_mask) : '',
+			mac: uc(read_line(sprintf('/sys/class/net/%s/address', lan_dev))),
+			lan_dev: lan_dev,
+			wan_ip: wan_ip,
+			tailscale_ip: ts_ip,
+			uptime: uptime_sec,
+			mem_total: mem_total,
+			mem_used_pct: mem_total > 0 ? int(((mem_total - mem_avail) * 100) / mem_total) : 0,
+			ports: master_ports
+		},
+		subnodes: subnodes,
+		clients: clients,
+		mesh_links: mesh_links
+	};
+}
+
+const methods = {
+	status: {
+		args: { force: false },
+		call: function(req) {
+			return collect_topology(req?.args?.force == true);
+		}
+	}
+};
+
+return { 'luci.mesh_topology': methods };

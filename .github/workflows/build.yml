@@ -1,0 +1,183 @@
+name: Build OpenWrt XG-040G-MD
+run-name: Build XG-040G-MD ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        default: xg040g-md-main
+        type: string
+      openwrt_ref:
+        description: OpenWrt branch or commit
+        required: true
+        default: main
+        type: string
+      prerelease:
+        description: Mark as prerelease
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build nokia_xg-040g-md-ubi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v6
+        with:
+          path: config-repo
+
+      - name: Free build space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/share/swift \
+            /usr/share/miniconda \
+            /usr/local/share/vcpkg \
+            /home/linuxbrew \
+            /usr/local/share/boost \
+            /usr/local/lib/node_modules \
+            /usr/local/julia*
+          sudo docker system prune -af || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+
+      - name: Clone OpenWrt (${{ inputs.openwrt_ref }})
+        run: |
+          git clone --depth 50 --branch "${{ inputs.openwrt_ref }}" \
+            https://github.com/openwrt/openwrt.git openwrt
+          git -C openwrt log -n 1 --oneline
+          sed -i \
+            -e 's|https://git.openwrt.org/feed/|https://github.com/openwrt/|g' \
+            -e 's|https://git.openwrt.org/project/|https://github.com/openwrt/|g' \
+            openwrt/feeds.conf.default
+          cat openwrt/feeds.conf.default
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: openwrt-an7581-dl-${{ hashFiles('config-repo/configs/xg-040g-md.config') }}
+          restore-keys: |
+            openwrt-an7581-dl-
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure and stage custom files
+        working-directory: openwrt
+        run: |
+          cp ../config-repo/configs/xg-040g-md.config .config
+          rm -rf files
+          cp -a ../config-repo/files files
+          chmod 755 files/etc/uci-defaults/*
+          chmod 755 files/usr/libexec/mesh-topology-probe files/usr/share/rpcd/ucode/luci.mesh_topology
+          make defconfig
+          grep -E "^CONFIG_TARGET_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y$" .config
+          grep -E "^CONFIG_PACKAGE_(tailscale|dnsmasq-full|kmod-nft-offload|kmod-tcp-bbr|luci-light|curl|htop|nano|zram-swap|kmod-zram)=" .config
+          ! grep -q "^CONFIG_PACKAGE_kmod-airoha-xpon=y$" .config
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j"$(nproc)"
+
+      - name: Build firmware
+        working-directory: openwrt
+        run: make -j"$(nproc)"
+
+      - name: Check disk space
+        if: always()
+        run: |
+          df -h /
+          df -i /
+
+      - name: Pack artifacts
+        run: |
+          mkdir -p release
+          OUT_DIR="openwrt/bin/targets/airoha/an7581"
+          ls -lh "$OUT_DIR"
+          cp "$OUT_DIR"/*nokia_xg-040g-md-ubi* release/
+          cp "$OUT_DIR"/sha256sums "$OUT_DIR"/profiles.json release/ 2>/dev/null || true
+          cp "$OUT_DIR"/*.manifest release/ 2>/dev/null || true
+          tar --zstd -cf release/openwrt-an7581-nokia_xg-040g-md-ubi-full.tar.zst \
+            -C openwrt/bin/targets/airoha an7581
+          (cd release && sha256sum * > release-sha256sums.txt)
+          ls -lh release
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-xg040g-md
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Create release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: openwrt-xg040g-md
+          path: release
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          args=(
+            "$RELEASE_TAG"
+            release/*
+            --repo "$GITHUB_REPOSITORY"
+            --target "$GITHUB_SHA"
+            --title "OpenWrt XG-040G-MD $RELEASE_TAG"
+            --generate-notes
+          )
+          if [ "$PRERELEASE" = true ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"

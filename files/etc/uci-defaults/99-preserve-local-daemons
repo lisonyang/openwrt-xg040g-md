@@ -1,0 +1,6 @@
+#!/bin/sh
+# Ensure preserved local /overlay daemons stay enabled after sysupgrade
+for svc in ec20-smsd nezha-agent; do
+	[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" enable 2>/dev/null || true
+done
+exit 0
